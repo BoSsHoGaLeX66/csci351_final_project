@@ -15,3 +15,7 @@ learning goal across sessions.
 - Defer the replicated state machine and virtual pet until requested.
 - After transport changes run the MPI smoke test described in README.md.
   Report separately what was verified about transport and about consensus.
+
+The students also own Driver.propose, Driver.run, Driver.step, Driver.dispatch,
+and distributed termination. Keep these as documented stubs until the team
+implements them. Support work includes local queues and MPI request management.

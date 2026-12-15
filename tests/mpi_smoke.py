@@ -1,8 +1,8 @@
-"""Exercise transport in a ring without importing Paxos."""
+"""Exercise transport in a ring and with broadcasts without importing Paxos."""
 
 from mpi4py import MPI
 
-from paxos.transport import Received, isend, receive
+from paxos.transport import Received, broadcast, isend, receive
 
 
 def main() -> None:
@@ -23,6 +23,22 @@ def main() -> None:
     reply = receive(source=right, tag=8)
     request.wait()
     assert reply == Received(right, 8, None)
+    comm.Barrier()
+    sender = size - 1
+    for tag, include_self in [(9, False), (10, True)]:
+        requests = []
+        if rank == sender:
+            requests = broadcast("hello", tag=tag, include_self=include_self)
+            assert len(requests) == (size if include_self else size - 1), (
+                f"Unexpected broadcast recipient count with {include_self=}"
+            )
+        if rank != sender or include_self:
+            message = receive(tag=tag)
+            assert message == Received(sender, tag, "hello"), (
+                f"Rank {rank} received an incorrect broadcast: {message!r}"
+            )
+        for request in requests:
+            request.wait()
     comm.Barrier()
     if rank == 0:
         print(f"MPI transport passed on {size} ranks.")
