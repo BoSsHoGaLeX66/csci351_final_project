@@ -1,5 +1,7 @@
 """Deterministic point-to-point delivery for single-instance tests."""
 
+import asyncio
+from inspect import isawaitable
 from collections import deque
 from copy import deepcopy
 from random import Random
@@ -45,7 +47,8 @@ class Network:
     def call(self, rank, method, *args):
         self.trace.append(f"rank {rank}: {method.__name__}{args!r}")
         try:
-            return method(*args)
+            result = method(*args)
+            return asyncio.run(result) if isawaitable(result) else result
         except NotImplementedError:
             reason = f"{method.__qualname__} is still a stub at rank {rank}."
         except Exception as exc:

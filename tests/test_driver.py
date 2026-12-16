@@ -1,6 +1,7 @@
 """Test driver plumbing independently of the student protocol."""
 
-from unittest.mock import Mock
+import asyncio
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -15,6 +16,7 @@ def participant(monkeypatch):
     factory = Mock()
     monkeypatch.setattr(driver, "Paxos", factory)
     node = driver.Driver(comm)
+    node.paxos.on_recieve = AsyncMock()
     factory.assert_called_once_with(1, 3)
     return node
 
@@ -73,10 +75,16 @@ def test_proposal_dispatches_broadcast(participant):
     assert participant.comm.isend.call_count == 2, "Each peer should get one copy"
 
 
-@pytest.mark.parametrize("bad", [
-    ("other", "data"), ("broadcast",), [(1, "local"), (3, "invalid")],
-    [(0, "remote"), (2,)], None,
-])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ("other", "data"),
+        ("broadcast",),
+        [(1, "local"), (3, "invalid")],
+        [(0, "remote"), (2,)],
+        None,
+    ],
+)
 def test_dispatch_rejects_entire_invalid_batch(participant, bad):
     with pytest.raises(ValueError):
         participant.dispatch(bad)
@@ -91,11 +99,16 @@ def test_step_alternates_sources_and_dispatches_replies(participant, monkeypatch
     monkeypatch.setattr(transport, "try_receive", receive)
     handler = participant.paxos.on_recieve
     handler.side_effect = [[], [(2, "reply"), (1, "local reply")], []]
-    for count in range(1, 4):
-        assert participant.step(), "Ready message was skipped"
-        assert handler.call_count == count, "Step should deliver exactly one message"
+    with asyncio.Runner() as runner:
+        for count in range(1, 4):
+            assert runner.run(participant.step()), "Ready message was skipped"
+            assert handler.await_count == count, (
+                "Step should deliver exactly one message"
+            )
     assert [call.args for call in handler.call_args_list] == [
-        (1, "first"), (0, "remote"), (1, "second")
+        (1, "first"),
+        (0, "remote"),
+        (1, "second"),
     ], "Both queues should get a turn while maintaining local FIFO order"
     receive.assert_called_once_with(tag=0, comm=participant.comm)
     participant.comm.isend.assert_called_once_with("reply", dest=2, tag=0)
@@ -106,7 +119,7 @@ def test_idle_step_cleans_up(participant, monkeypatch):
     monkeypatch.setattr(transport, "try_receive", Mock(return_value=None))
     participant.send(0, "hello")
     participant.pending_requests[0].Test.return_value = True
-    assert participant.step() is False, "Idle polling reported a delivery"
+    assert asyncio.run(participant.step()) is False, "Idle polling reported a delivery"
     assert not participant.pending_requests, "Idle polling missed a completed send"
     participant.paxos.on_recieve.assert_not_called()
 
@@ -121,7 +134,7 @@ def test_run_survives_idle_poll_and_returns_false_decision(participant, monkeypa
         return []
 
     participant.paxos.on_recieve.side_effect = record_result
-    assert participant.run() is False, "False is a valid decision"
+    assert asyncio.run(participant.run()) is False, "False is a valid decision"
     assert not participant.running, "Running flag was left set after returning"
 
 
@@ -134,7 +147,9 @@ def test_run_honors_stop(participant):
         return []
 
     participant.paxos.on_recieve.side_effect = request_stop
-    assert participant.run() is None, "Stopping should preserve an undecided state"
+    assert asyncio.run(participant.run()) is None, (
+        "Stopping should preserve an undecided state"
+    )
     assert not participant.running
 
 
@@ -142,5 +157,53 @@ def test_run_resets_flag_on_error(participant):
     participant.send(1, "bad")
     participant.paxos.on_recieve.side_effect = ValueError("bad message")
     with pytest.raises(ValueError, match="bad message"):
-        participant.run()
+        asyncio.run(participant.run())
     assert not participant.running, "An exception left the driver marked running"
+
+
+def test_suspended_handler_allows_other_traffic(participant, monkeypatch):
+    monkeypatch.setattr(transport, "try_receive", Mock(return_value=None))
+
+    async def exercise():
+        release = asyncio.Event()
+
+        async def handler(source, payload):
+            if payload == "slow":
+                await release.wait()
+            return [(2, payload)]
+
+        participant.paxos.on_recieve.side_effect = handler
+        participant.send(1, "slow")
+        participant.send(1, "fast")
+        assert await participant.step()
+        assert len(participant.pending_handlers) == 1
+        assert await participant.step()
+        participant.comm.isend.assert_called_once_with("fast", dest=2, tag=0)
+        release.set()
+        assert not await participant.step(), (
+            "Resuming a handler counted a second delivery"
+        )
+        assert not participant.pending_handlers
+        assert [c.args[0] for c in participant.comm.isend.call_args_list] == [
+            "fast",
+            "slow",
+        ]
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=1))
+
+
+def test_shutdown_cancels_suspended_handler(participant):
+    async def exercise():
+        async def handler(source, payload):
+            await asyncio.Event().wait()
+
+        participant.paxos.on_recieve.side_effect = handler
+        participant.send(1, "slow")
+        assert await participant.step()
+        (task,) = participant.pending_handlers
+        await participant.cancel_handlers()
+        assert task.cancelled(), "An old handler could still send after shutdown"
+        assert not participant.pending_handlers
+        participant.comm.isend.assert_not_called()
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=1))

@@ -1,8 +1,8 @@
 """MPI communication for one local Paxos participant."""
 
+import asyncio
 from collections import deque
 from copy import deepcopy
-from time import sleep
 from typing import Literal
 
 from mpi4py import MPI
@@ -25,6 +25,7 @@ class Driver:
         self.local_messages: deque[transport.Received] = deque()
         self.running = False
         self._prefer_local = True
+        self.pending_handlers: list[asyncio.Task] = []
 
     def propose(self, value: object) -> None:
         """Submit a value and dispatch the resulting traffic without waiting."""
@@ -32,7 +33,7 @@ class Driver:
         if outgoing is not None:
             self.dispatch(outgoing)
 
-    def run(self) -> object | None:
+    async def run(self) -> object | None:
         """Process events until stopped or locally decided and idle.
 
         A local decision does not imply global termination. Keep the driver
@@ -41,32 +42,57 @@ class Driver:
         self.running = True
         try:
             while self.running:
-                if not self.step():
+                if not await self.step():
                     if self.paxos.decided_value is not None:
                         break
-                    sleep(0.0001)
+                    await asyncio.sleep(0.0001)
             return self.paxos.decided_value
         finally:
             self.running = False
+            await self.cancel_handlers()
             self.cleanup_requests()
 
-    def step(self) -> bool:
-        """Deliver at most one message, alternating local and MPI when both are ready."""
+    async def cancel_handlers(self) -> None:
+        """Cancel suspended deliveries at local shutdown, failure, or trial cutoff."""
+        tasks, self.pending_handlers = self.pending_handlers, []
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for task in tasks:
+                if not task.cancelled():
+                    task.result()
+
+    async def step(self) -> bool:
+        """Start at most one delivery. A suspended handler leaves the inbox available.
+
+        True counts a new delivery only. Resuming a delayed handler does not
+        consume another message. All steps must run on the same event loop.
+        """
         self.cleanup_requests()
         message = None
         if not self.local_messages or not self._prefer_local:
             message = transport.try_receive(tag=0, comm=self.comm)
-        if message is None:
-            if not self.local_messages:
-                return False
+        if message is not None:
+            self._prefer_local = True
+        elif self.local_messages:
             message = self.local_messages.popleft()
             self._prefer_local = False
-        else:
-            self._prefer_local = True
 
-        outgoing = self.paxos.on_recieve(message.source, message.payload)
-        self.dispatch(outgoing)
-        return True
+        if message is not None:
+            handler = self.paxos.on_recieve(message.source, message.payload)
+            self.pending_handlers.append(asyncio.create_task(handler))
+
+        if self.pending_handlers:
+            # Give each handler a turn without waiting for its backoff timer.
+            await asyncio.sleep(0)
+            for task in self.pending_handlers.copy():
+                if task.done():
+                    self.pending_handlers.remove(task)
+                    outgoing = task.result()
+                    if outgoing is not None:
+                        self.dispatch(outgoing)
+        return message is not None
 
     def dispatch(self, outgoing: DispatchResult) -> None:
         """Validate a complete batch before sending any of its messages."""

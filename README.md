@@ -51,15 +51,20 @@ and can inspect the outgoing messages after each event.
 ## MPI driver
 
 [Driver](paxos/driver.py) owns one participant per rank. A caller submits
-a value with `propose(value)`. Each rank calls `run()` to process messages
+a value with `propose(value)`. Each rank uses `await driver.run()` to process messages
 until it has a local decision and an idle poll, or until `stop()` is called.
 The return value is the local decision, with `None` for an undecided stop.
 Without a proposal or a stop request the loop can wait indefinitely.
 
 `dispatch()` validates targeted sends and handles broadcasts. The sender
-queues its own copy locally. `step()` delivers at most one message, alternating
+queues its own copy locally. `await driver.step()` starts at most one delivery, alternating
 between the local FIFO queue and MPI tag 0 when both have traffic. It also
-checks outstanding sends for completion.
+checks outstanding sends for completion. Run all steps on the same asyncio
+event loop. Each delivery has its own task so sleeping retries leave the
+inbox available. A step returns True for a new delivery only. A resumed
+handler can still produce outgoing traffic on a step that returns False.
+When manually stepping a driver, use `await driver.cancel_handlers()` at
+shutdown. See [the MPI example](tests/mpi_consensus_smoke.py).
 
 A local return can leave late replies or unfinished sends. The single-proposer
 smoke test uses a barrier and continues stepping to drain available replies.
@@ -140,8 +145,8 @@ come from proposals, agree across ranks, and remain stable.
 
 Each call to `run()` defaults to at most 500 deliveries. A shorter prefix
 can isolate a particular failure window. The simulator does not model real
-time. The new schedule tests suppress backoff sleeps while leaving the
-participant's actions and the order of deliveries observable.
+time. It completes one handler per delivery with the async delay mocked
+out. The driver tests and MPI experiments exercise concurrent handlers.
 
 ### Coverage and replay
 
@@ -229,3 +234,68 @@ The sender rank is passed separately. Silence is `[]`.
 The REJECT test allows a deferred retry or an immediate new PREPARE.
 The duplicate delivery cases check repeated inputs to a handler in isolation.
 They do not simulate additional process crashes.
+
+## Benchmark MPI message complexity
+
+Run [benchmark.py](benchmark.py) once from the project root. It starts a fresh
+MPI job per trial with the current Python interpreter. The launcher requires
+`mpiexec` on PATH. Use `uv run python benchmark.py --help` for all options.
+
+```sh
+# Baseline, contention, and crash-stop trials
+uv run python benchmark.py --processes 5 --proposers 1 --verbose
+uv run python benchmark.py -n 5 -p 3 --trials 10 --seed 42 --output results/runs.csv
+uv run python benchmark.py -n 7 -p 3 -f 2 --fail-min 1 --fail-max 3 --timeout 15 --seed 42
+# Intentionally lose the majority
+uv run python benchmark.py -n 5 -p 2 -f 3 --allow-over-quorum --fail-max 1 --seed 42
+```
+
+To collect a process-count sweep, append results to the same CSV.
+
+```sh
+for n in 3 5 7 9 11; do
+    uv run python benchmark.py -n "$n" -p 1 --trials 5 --seed 42 --output results/baseline.csv
+done
+```
+
+### What the numbers mean
+
+- `network_messages` counts initiated Paxos sends between ranks, even on one
+  computer or when the receiver has failed. A broadcast adds N − 1 remote
+  sends and one local copy. `logical_messages` includes both. The six
+  message-type columns count remote sends only. MPI control traffic is excluded.
+- With one proposer and no failures, expect 5(N − 1) remote sends and 5N
+  logical messages after all replies have arrived. Each additional PREPARE
+  broadcast by a proposer counts as a retry.
+- The seed determines proposer ranks, crash schedules, and per-rank backoff
+  random streams. It increases by one per trial. MPI delivery order can vary.
+  Proposers submit distinct values such as `proposal_2` before delivery starts.
+- Any rank, including a proposer, may fail after processing a randomly selected
+  number of messages (default 1–2, inclusive). The triggering handler completes
+  first. Crashed ranks stop participating in Paxos and discard further messages
+  but remain alive for MPI accounting. No replacement proposers are started.
+  The console shows actual/requested failures. Check `failure_schedule` and
+  `failed_ranks` in verbose or CSV output if a trigger was never reached.
+- `SUCCESS` requires at least one survivor and the same proposed value learned
+  by all survivors. Decisions observed before crashes also count for agreement.
+  Other outcomes include `PARTIAL`, `NO_SURVIVORS`, `DISAGREEMENT`,
+  `INVALID_VALUE`, `STALLED` (traffic exhausted), and `TIMEOUT`.
+- The worker periodically pauses for a global count of sent messages minus
+  processed and discarded messages. At zero balance it also checks for
+  suspended handlers. The trial can finish when none remain or every
+  survivor has decided. Failure and cutoff cancel suspended tasks. This measurement
+  assumes every MPI rank participates in bookkeeping. It is separate from
+  the team's general distributed termination design.
+- `decision_ms` measures the last surviving learner's first decision relative
+  to the synchronized start. `elapsed_ms` includes sampling overhead through
+  the last checkpoint. Both exclude MPI startup. Sampling every roughly 5 ms
+  can affect scheduling. The default 10-second cutoff is checked between
+  steps. MPI synchronization can delay the final snapshot. `timed_out` flags a cutoff
+  even if the survivors agreed while traffic was outstanding.
+- Repeated runs report a success rate across all trials. Message statistics
+  use completed successes only, with population standard deviation and
+  nearest-rank p95. Keep timeout rows for analysis because their message
+  counts can be incomplete. Launcher errors exit with a diagnostic.
+
+Run `uv run pytest -q tests/test_benchmark.py` to check accounting and real MPI
+launches. The benchmark tests require an MPI launcher with three available ranks.

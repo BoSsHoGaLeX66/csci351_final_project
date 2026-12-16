@@ -1,4 +1,5 @@
-from unittest.mock import Mock
+import asyncio
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -10,10 +11,11 @@ def test_route_to_one_handler(node, monkeypatch, kind):
     handlers = {}
     for name in dir(node):
         if name.startswith("receive_"):
-            handlers[name] = Mock(return_value=[(2, {"test": name})])
+            mock_type = AsyncMock if name == "receive_reject" else Mock
+            handlers[name] = mock_type(return_value=[(2, {"test": name})])
             monkeypatch.setattr(node, name, handlers[name])
     payload = message(kind, rank=2)
-    result = node.on_recieve(2, payload)
+    result = asyncio.run(node.on_recieve(2, payload))
     target = "receive_" + kind.lower()
     called = [name for name, handler in handlers.items() if handler.called]
     assert called == [target], f"{kind} should reach only {target}, reached {called}"
@@ -23,5 +25,5 @@ def test_route_to_one_handler(node, monkeypatch, kind):
 
 def test_unknown_message(node):
     with pytest.raises(ValueError):
-        node.on_recieve(1, message("UNKNOWN"))
+        asyncio.run(node.on_recieve(1, message("UNKNOWN")))
     assert node.decided_value is None

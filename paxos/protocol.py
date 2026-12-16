@@ -4,6 +4,7 @@ from math import floor
 from typing import NamedTuple
 from random import randint
 import time
+import asyncio
 
 # Each outgoing message is a (destination rank, payload) pair.
 Outgoing = tuple[int, object]
@@ -31,6 +32,7 @@ class Paxos:
         self.promises = {}
         self.acknowledgments = []
         self.quorum_response = False
+        self.rejects = 0
 
         # Acceptor state
         self.promised_ballot = Ballot()
@@ -61,7 +63,9 @@ class Paxos:
 
         return ("broadcast", message)
 
-    def on_recieve(self, source: int, payload: dict) -> list[Outgoing] | tuple:
+    async def on_recieve(
+        self, source: int, payload: dict
+    ) -> list[Outgoing] | tuple | None:
         """Route an incoming message to its receive_* handler."""
         msg_type = payload["type"]
 
@@ -79,7 +83,8 @@ class Paxos:
                 return self.receive_accepted(source, payload)
 
             case "REJECT":
-                return self.receive_reject(source, payload)
+                message = await self.receive_reject(source, payload)
+                return message
 
             case "DECIDE":
                 return self.receive_decide(source, payload)
@@ -198,15 +203,16 @@ class Paxos:
 
         return []
 
-    def receive_reject(
+    async def receive_reject(
         self, source: int, payload: dict
     ) -> list[Outgoing] | tuple | None:
         """Handle a REJECT message from source."""
         self.counter = max(self.counter, payload["ballot"].counter)
 
         if payload["ballot"] == self.current_ballot and self.decided_value is None:
-            rand_delay = randint(50, 500)
-            time.sleep(rand_delay / 1000)
+            self.rejects += 1
+            rand_delay = randint(50, 500) * 2**self.rejects
+            await asyncio.sleep(rand_delay / 10000)
 
             self.counter = max(self.counter, payload["promised_ballot"].counter)
 

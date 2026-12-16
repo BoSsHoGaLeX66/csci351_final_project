@@ -4,6 +4,8 @@ import pytest
 
 from tests.network import Network
 
+pytestmark = pytest.mark.usefixtures("no_backoff")
+
 
 @pytest.mark.parametrize("size, proposer", [(1, 0), (3, 0), (3, 1), (3, 2), (5, 4), (7, 3)])
 def test_one_proposer(size, proposer):
