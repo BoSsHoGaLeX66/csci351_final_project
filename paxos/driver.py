@@ -2,6 +2,7 @@
 
 from collections import deque
 from copy import deepcopy
+from time import sleep
 from typing import Literal
 
 from mpi4py import MPI
@@ -23,58 +24,72 @@ class Driver:
         self.pending_requests: list[MPI.Request] = []
         self.local_messages: deque[transport.Received] = deque()
         self.running = False
+        self._prefer_local = True
 
     def propose(self, value: object) -> None:
-        """Submit one application value to the local participant.
-
-        Paxos.propose owns proposal semantics. Its result describes outgoing
-        traffic for dispatch, even when there are no messages to send.
-        What should the caller expect to know when this method returns?
-        """
-        message = self.paxos.propose(value)
-
-        if message:
-            self.broadcast(message[0])
+        """Submit a value and dispatch the resulting traffic without waiting."""
+        outgoing = self.paxos.propose(value)
+        if outgoing is not None:
+            self.dispatch(outgoing)
 
     def run(self) -> object | None:
-        """Run the event loop and return the local decision, if any, on exit.
+        """Process events until stopped or locally decided and idle.
 
-        Consider how running, step(), and stop() interact. An idle step says
-        nothing about messages still in flight. What evidence would let the
-        group shut down safely? Who will keep receiving while sends finish?
-        The team owns the distributed termination design.
+        A local decision does not imply global termination. Keep the driver
+        alive for any outstanding requests and late traffic after return.
         """
-        raise NotImplementedError("Driver.run is for the team to implement")
+        self.running = True
+        try:
+            while self.running:
+                if not self.step():
+                    if self.paxos.decided_value is not None:
+                        break
+                    sleep(0.0001)
+            return self.paxos.decided_value
+        finally:
+            self.running = False
+            self.cleanup_requests()
 
     def step(self) -> bool:
-        """Process at most one message. Return True only for a delivered message.
+        """Deliver at most one message, alternating local and MPI when both are ready."""
+        self.cleanup_requests()
+        message = None
+        if not self.local_messages or not self._prefer_local:
+            message = transport.try_receive(tag=0, comm=self.comm)
+        if message is None:
+            if not self.local_messages:
+                return False
+            message = self.local_messages.popleft()
+            self._prefer_local = False
+        else:
+            self._prefer_local = True
 
-        Both local_messages and transport.try_receive(comm=self.comm) provide
-        Received objects. The latter consumes a matching message. How will
-        you avoid losing a message or starving either source of traffic?
-
-        The participant's entry point is on_recieve(source, payload). Its
-        output uses the dispatch contract. Consider when cleanup_requests()
-        should run, including on iterations with no incoming traffic.
-        """
-        raise NotImplementedError("Driver.step is for the team to implement")
+        outgoing = self.paxos.on_recieve(message.source, message.payload)
+        self.dispatch(outgoing)
+        return True
 
     def dispatch(self, outgoing: DispatchResult) -> None:
-        """Interpret a delivery request without inspecting the payload.
+        """Validate a complete batch before sending any of its messages."""
+        if isinstance(outgoing, tuple) and len(outgoing) == 2 and outgoing[0] == "broadcast":
+            self.broadcast(outgoing[1])
+            return
+        if not isinstance(outgoing, list):
+            raise ValueError(f"Expected a list or ('broadcast', payload), got {outgoing!r}")
 
-        The simulator accepts ("broadcast", payload) for all ranks, a list
-        of (destination, payload) pairs for targeted sends, and [] for silence.
-        The delivery helpers are send() and broadcast(). How should malformed
-        output be reported, especially if only part of a list is invalid?
-        """
-        raise NotImplementedError("Driver.dispatch is for the team to implement")
+        for item in outgoing:
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise ValueError(f"Expected (destination, payload), got {item!r}")
+            self._validate_rank(item[0])
+        for destination, payload in outgoing:
+            self.send(destination, payload)
+
+    def _validate_rank(self, destination: int) -> None:
+        if type(destination) is not int or not 0 <= destination < self.size:
+            raise ValueError(f"Expected a rank in [0, {self.size}), got {destination!r}")
 
     def send(self, destination: int, payload: object) -> None:
         """Queue a local copy or start a remote send on this communicator."""
-        if type(destination) is not int or not 0 <= destination < self.size:
-            raise ValueError(
-                f"Expected a rank in [0, {self.size}), got {destination!r}"
-            )
+        self._validate_rank(destination)
         if destination == self.rank:
             self.local_messages.append(
                 transport.Received(self.rank, 0, deepcopy(payload))

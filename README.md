@@ -1,8 +1,7 @@
 # CSCI 351 · Paxos with Python and MPI
 
 Our first goal is to implement consensus on one value and explain why it
-works. The MPI transport runs today. The team tests its Paxos class in a
-single-process simulator. Performance experiments come later, followed by a possible replicated
+works. The team tests its Paxos class in a single-process simulator and with MPI. Performance experiments come later, followed by a possible replicated
 virtual pet.
 
 ## Run the transport check
@@ -51,16 +50,21 @@ and can inspect the outgoing messages after each event.
 
 ## MPI driver
 
-[Driver](paxos/driver.py) owns one participant per rank. The team implements
-`propose`, `dispatch`, `step`, `run`, and distributed termination. Each stub
-documents its contract and design questions. End-to-end consensus over MPI
-still depends on the driver stubs.
+[Driver](paxos/driver.py) owns one participant per rank. A caller submits
+a value with `propose(value)`. Each rank calls `run()` to process messages
+until it has a local decision and an idle poll, or until `stop()` is called.
+The return value is the local decision, with `None` for an undecided stop.
+Without a proposal or a stop request the loop can wait indefinitely.
 
-Driver broadcasts include the sender through a local FIFO queue. The
-transport helper handles only remote peers in this case. Both local and remote
-messages use `Received`. The driver retains unfinished sends until
-`cleanup_requests()` observes completion. Calling `stop()` only clears the
-local running flag.
+`dispatch()` validates targeted sends and handles broadcasts. The sender
+queues its own copy locally. `step()` delivers at most one message, alternating
+between the local FIFO queue and MPI tag 0 when both have traffic. It also
+checks outstanding sends for completion.
+
+A local return can leave late replies or unfinished sends. The single-proposer
+smoke test uses a barrier and continues stepping to drain available replies.
+That check assumes all ranks participate. General distributed termination
+remains a separate project task.
 
 Run the infrastructure checks from the project root with uv.
 
@@ -68,6 +72,12 @@ Run the infrastructure checks from the project root with uv.
 uv run pytest -q tests/test_driver.py tests/test_network.py
 uv run mpiexec -n 3 .venv/bin/python -m tests.mpi_smoke
 uv run mpiexec -n 3 .venv/bin/python -m tests.mpi_driver_smoke
+```
+
+Run the real single-proposer consensus check with a time limit.
+
+```sh
+timeout 20s uv run mpiexec -n 3 .venv/bin/python -m tests.mpi_consensus_smoke
 ```
 
 ## Messaging
