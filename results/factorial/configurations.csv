@@ -1,0 +1,13 @@
+variant,execution,backoff,divisor,counting
+A1,blocking,random,1000,NA
+A2,blocking,random,10000,NA
+A3,async,random,1000,NA
+A4,async,random,10000,NA
+B1,blocking,exponential,1000,all
+B2,blocking,exponential,1000,relevant
+B3,blocking,exponential,10000,all
+B4,blocking,exponential,10000,relevant
+B5,async,exponential,1000,all
+B6,async,exponential,1000,relevant
+B7,async,exponential,10000,all
+B8,async,exponential,10000,relevant

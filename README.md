@@ -1,136 +1,97 @@
-# CSCI 351 · Paxos with Python and MPI
+# Paxos with Python and MPI
 
-Our first goal is to implement consensus on one value and explain why it
-works. The team tests its Paxos class in a single-process simulator and with MPI. Performance experiments come later, followed by a possible replicated
-virtual pet.
+**CSCI 351 Distributed Computing** · Professor Talmage · December 17, 2026<br>
+Alex Searle, Avery Hood, and Sumit Dhar
 
-## Run the transport check
+[Final report (PDF)](report/final_report.pdf) · [LaTeX source](report/final_report.tex) · [Experiment results](results/factorial/README.md)
 
-Use Python 3.10 or newer and an MPI installation such as MPICH or Open MPI.
-Use the launcher from the same MPI installation as mpi4py. From the repository
-root, run
+This project implements single-decree Paxos. Each MPI process (rank) can propose,
+accept, and learn a value. We use it to study how processes agree on one value
+when several propose at once, messages arrive in different orders, or processes
+stop participating. A replicated state machine is future work.
+
+## Run a live demo
+
+Install Python 3.11 or later, [uv](https://docs.astral.sh/uv/), and an MPI
+runtime such as MPICH. The launcher and the MPI library loaded by mpi4py must
+match. We used MPICH 4.3.2. From the repository root, run
 
 ```sh
-python3 -m pip install -r requirements.txt
-mpiexec -n 3 python3 -m tests.mpi_smoke
+uv sync
+mpiexec --version
+uv run python benchmark.py -n 3 -p 1 --seed 42 --demo
 ```
 
-Expect `MPI transport passed on 3 ranks.` Each process sends a Python object
-to its right-hand neighbor and sends a reply in the opposite direction.
-The check also verifies broadcasts with and without sender delivery. It exercises no Paxos code.
+The script launches MPI itself. With this seed, rank 2 submits its value.
+Look for these events, shown here without the elapsed times.
 
-## Where code belongs
+```text
+rank 2  PROPOSE  value=proposal_2
+rank 2  DECIDED  value=proposal_2
+rank 0  DECIDED  value=proposal_2
+rank 1  DECIDED  value=proposal_2
+```
 
-| File | Responsibility |
-| --- | --- |
-| [paxos/transport.py](paxos/transport.py) | Send and receive Python objects and expose MPI metadata. |
-| [paxos/protocol.py](paxos/protocol.py) | Student-owned Paxos state and decisions for one participant. |
-| [tests/mpi_smoke.py](tests/mpi_smoke.py) | Runnable example of the messaging helpers. |
-
-Each MPI rank hosts one `Paxos(rank, members)` instance and acts as a
-proposer, acceptor, and learner. Call `propose(value)` for a local proposal.
-Deliver an incoming message through `on_recieve(source, payload)`, where
-`source` is the sender's rank. The team will implement dispatch to one of
-six handlers in [protocol.py](paxos/protocol.py).
-
-- `receive_prepare` and `receive_promise`
-- `receive_accept` and `receive_accepted`
-- `receive_decide` and `receive_reject`
-
-Each handler takes `(source, payload)`. The proposal, dispatch, and handler
-methods can return `("broadcast", payload)` directly to the simulator for
-delivery to every live rank, including the sender. The simulator queues a
-separate copy for each rank. For targeted sends, return a list of outgoing
-`(destination, payload)` pairs. An empty
-list means no sends. The message format remains open.
-
-This interface lets you test the same participant with a hand-written sequence
-of inputs or with the MPI driver. In a test, you control the delivery order
-and can inspect the outgoing messages after each event.
-
-## MPI driver
-
-[Driver](paxos/driver.py) owns one participant per rank. A caller submits
-a value with `propose(value)`. Each rank uses `await driver.run()` to process messages
-until it has a local decision and an idle poll, or until `stop()` is called.
-The return value is the local decision, with `None` for an undecided stop.
-Without a proposal or a stop request the loop can wait indefinitely.
-
-`dispatch()` validates targeted sends and handles broadcasts. The sender
-queues its own copy locally. `await driver.step()` starts at most one delivery, alternating
-between the local FIFO queue and MPI tag 0 when both have traffic. It also
-checks outstanding sends for completion. Run all steps on the same asyncio
-event loop. Each delivery has its own task so sleeping retries leave the
-inbox available. A step returns True for a new delivery only. A resumed
-handler can still produce outgoing traffic on a step that returns False.
-When manually stepping a driver, use `await driver.cancel_handlers()` at
-shutdown. See [the MPI example](tests/mpi_consensus_smoke.py).
-
-A local return can leave late replies or unfinished sends. The single-proposer
-smoke test uses a barrier and continues stepping to drain available replies.
-That check assumes all ranks participate. General distributed termination
-remains a separate project task.
-
-Run the infrastructure checks from the project root with uv.
+Now try competing proposals, a simulated failure, or a message trace.
 
 ```sh
-uv run pytest -q tests/test_driver.py tests/test_network.py
+uv run python benchmark.py -n 5 -p 3 --seed 42 --demo
+uv run python benchmark.py -n 5 -p 5 -f 1 --seed 42 --demo
+uv run python benchmark.py -n 3 -p 1 --seed 42 --trace
+```
+
+- `--demo` shows initial proposals, retries, each rank's first decision,
+  simulated failures and the trial cutoff. Times are milliseconds since each
+  rank left the start barrier. MPI can display lines out of order.
+- `--trace` includes the demo plus outgoing messages, destinations and ballot
+  details. A broadcast appears once as `-> all`, including the local copy.
+  `DECIDE` is a message. `DECIDED` shows the rank's observed decision.
+- Events go to stderr. The trial summary and optional `--verbose` JSON go to
+  stdout. Leave both demo flags off for timing experiments because printing
+  can affect scheduling.
+
+## Project structure
+
+```mermaid
+flowchart TD
+    Launcher[benchmark.py] -->|mpiexec| Worker[benchmarks/experiment.py per rank]
+    Worker --> Driver[paxos/driver.py]
+    Driver <--> Protocol[paxos/protocol.py]
+    Driver <--> Transport[paxos/transport.py]
+    Transport <--> Peers[Other MPI ranks]
+    Simulator[tests/network.py] <--> Protocol
+```
+
+| Component | Responsibility |
+| --- | --- |
+| [Paxos](paxos/protocol.py) | Student implementation of the protocol, including ballot ordering, message handlers and decisions. |
+| [Driver](paxos/driver.py) | Runs asynchronous handlers, queues local messages and tracks MPI sends. |
+| [Transport](paxos/transport.py) | Sends and receives Python objects with mpi4py. |
+| [Simulator](tests/network.py) | Exercises the same protocol with controlled delivery and crashes in memory. |
+| [Benchmark worker](benchmarks/experiment.py) | Runs a trial, collects [metrics](benchmarks/results.py) and optionally prints [demo events](benchmarks/demo.py). |
+
+## Verify the project
+
+Run the checks separately to distinguish MPI connectivity, driver communication
+and single-proposer consensus. These commands use the uv environment on Linux.
+
+```sh
 uv run mpiexec -n 3 .venv/bin/python -m tests.mpi_smoke
 uv run mpiexec -n 3 .venv/bin/python -m tests.mpi_driver_smoke
+uv run mpiexec -n 3 .venv/bin/python -m tests.mpi_consensus_smoke
+uv run pytest -q
 ```
 
-Run the real single-proposer consensus check with a time limit.
+The full suite launches real MPI trials. For just the protocol and simulated
+network, run `uv run pytest -q tests/unit tests/test_paxos.py tests/test_network.py`.
+To focus on one method, use `uv run pytest -v tests/unit/test_propose.py`.
 
-```sh
-timeout 20s uv run mpiexec -n 3 .venv/bin/python -m tests.mpi_consensus_smoke
-```
+**Known test failures.** Three defensive tests in
+[test_receive_decide.py](tests/unit/test_receive_decide.py) inject a second
+decision with a different Python type. Python compares `False == 0` and
+`True == 1` as equal. The tests require the original type to remain unchanged.
 
-## Messaging
-
-- `try_receive()` returns `None` if no matching message is available.
-  Otherwise it consumes one message and returns a `Received` object.
-
-
-- `isend(destination, payload, tag=0)` starts a send. Keep the returned request
-  until completion. When peers send to each other, give them a chance to
-  receive before calling `request.wait()`. Waiting immediately on every send
-  can deadlock. Completion alone does not tell you the peer processed the message.
-- `broadcast(payload, tag=0)` starts a send to every other rank. Only the
-  sender calls it. Peers use the usual `receive()`. Keep the returned list
-  of requests and call `wait()` on each when safe. Use `include_self=True`
-  to also receive a local copy, then receive it before waiting.
-- `receive()` blocks until a message arrives and returns an object with
-  `source`, `tag`, and `payload`. Use `receive(source=2, tag=7)` to wait for
-  a specific sender and tag. All transport helpers accept an optional `comm=` argument.
-
-## First design discussion
-
-Sketch a three-process trace on paper. What information does each participant
-know locally? Which events could arrive in a different order? What must remain
-true if two participants propose different values? Use your answers to design
-the message types and write the first protocol tests.
-
-For later profiling, keep timing in the driver and count messages at the
-transport boundary. Define the start and end of a decision before comparing
-latency and message counts across process counts. Record the MPI version and
-whether ranks share a host so the measurements are reproducible.
-
-## Run the single-instance tests
-
-From the repository root, use one Python process. The simulator delivers
-messages in memory without launching MPI.
-
-```sh
-python3 -m pip install -r requirements-dev.txt
-python3 -m pytest -q
-```
-
-Run `python3 -m pytest -xv tests/test_paxos.py` to stop at the first protocol
-failure. The failure report includes the recent calls, live ranks, proposals,
-and observed decisions. The parameter IDs identify the schedule to replay.
-Run `python3 -m pytest -q tests/test_network.py` to check the simulator alone.
-
-The provisional tests assume one participant per rank, each able to propose
+The simulator tests assume one participant per rank, each able to propose
 and learn. They read `decided_value` through `read_decision` in
 [tests/network.py](tests/network.py), reserving `None` for undecided.
 The simulator distinguishes values by Python type as well as equality, so
@@ -189,52 +150,6 @@ failure there alone does not show that a valid schedule produces those inputs.
 Full branch coverage and bounded runs cannot prove safety or termination.
 MPI smoke tests measure communication separately.
 
-## Test one Paxos method at a time
-
-Each file in [tests/unit](tests/unit) targets one method. Run from the
-repository root. No MPI launcher or completed event loop is needed.
-
-```sh
-uv run pytest -v tests/unit/test_init.py
-uv run pytest -v tests/unit/test_propose.py
-uv run pytest -v tests/unit/test_on_recieve.py
-uv run pytest -v tests/unit/test_receive_prepare.py
-uv run pytest -v tests/unit/test_receive_promise.py
-uv run pytest -v tests/unit/test_receive_accept.py
-uv run pytest -v tests/unit/test_receive_accepted.py
-uv run pytest -v tests/unit/test_receive_decide.py
-uv run pytest -v tests/unit/test_receive_reject.py
-```
-
-Use `uv run pytest -v tests/unit` to run all method tests. A method that
-still raises `NotImplementedError` will fail its own cases. The routing tests
-replace all six handlers with mocks. The handler tests bypass the router.
-[Fixtures](tests/unit/conftest.py) supply fresh nodes and a pending proposal
-without calling `propose()`. Use [the simulator tests](tests/test_paxos.py)
-later to check that the methods work together.
-
-### Provisional handler contracts
-
-These examples describe the current project choices.
-Revise the tests if the team chooses a different wire format or retry policy.
-[Message examples](tests/unit/messages.py) use dictionaries with `type` and
-`ballot`. A ballot is a `Ballot(counter, rank)` named tuple from `paxos.protocol`.
-The counter is compared first, with rank breaking ties.
-The sender rank is passed separately. Silence is `[]`.
-
-| Message | Additional fields used in examples | Delivery |
-| --- | --- | --- |
-| PREPARE | The current proposal includes `value` | Broadcast |
-| PROMISE | `accepted_ballot` and `accepted_value`, initially `Ballot(-1, -1)` and `None` | Reply to proposer |
-| ACCEPT | `value` | Broadcast |
-| ACCEPTED | `value` | Reply to proposer |
-| DECIDE | `value` | Broadcast |
-| REJECT | `promised_ballot` alongside the rejected `ballot` | Reply to proposer |
-
-The REJECT test allows a deferred retry or an immediate new PREPARE.
-The duplicate delivery cases check repeated inputs to a handler in isolation.
-They do not simulate additional process crashes.
-
 ## Benchmark MPI message complexity
 
 Run [benchmark.py](benchmark.py) once from the project root. It starts a fresh
@@ -271,7 +186,7 @@ done
   random streams. It increases by one per trial. MPI delivery order can vary.
   Proposers submit distinct values such as `proposal_2` before delivery starts.
 - Any rank, including a proposer, may fail after processing a randomly selected
-  number of messages (default 1–2, inclusive). The triggering handler completes
+  number of messages (default 1–2, inclusive). The triggering message is processed
   first. Crashed ranks stop participating in Paxos and discard further messages
   but remain alive for MPI accounting. No replacement proposers are started.
   The console shows actual/requested failures. Check `failure_schedule` and
@@ -299,3 +214,41 @@ done
 
 Run `uv run pytest -q tests/test_benchmark.py` to check accounting and real MPI
 launches. The benchmark tests require an MPI launcher with three available ranks.
+
+## What we observed
+
+The [backoff pilot](results/factorial/README.md) ran 588 MPI jobs on one
+machine. Across matched settings with competing proposers, asynchronous
+waiting completed 241 of 258 trials and blocking waits completed 115 of 258.
+The current asynchronous exponential policy completed all 43 contested
+settings. Each setting was tried once per policy, so these counts describe the
+runs we observed. See the [methods](results/factorial/methods.md) for delay
+ranges, hardware, and limitations.
+
+[![Completion by retry policy](report/figures/completion.png)](results/factorial/README.md)
+
+In the [32-rank failure sweep](results/32_ranks_failures.csv), all 32 ranks
+proposed. The runs with 1 through 15 simulated failures reached consensus.
+With 16 failures, only 16 ranks remained and the run timed out. A majority of
+the original 32 requires 17 ranks.
+
+[Failure graph](results/32_ranks_failures.png) · [Retry strategy comparison](results/async_comparison.png)
+
+## Rebuild the report
+
+The report combines the [Word draft](Final%20Project%20Report%20.docx) and
+[original proofs](paxos_proofs.tex). Its [appendix](report/proofs.tex),
+[figures](report/figures) and [bibliography](report/references.bib) are
+self-contained. With pdfLaTeX, BibTeX and the LaTeX packages listed in the
+preamble installed, run
+
+```sh
+cd report
+pdflatex final_report.tex
+bibtex final_report
+pdflatex final_report.tex
+pdflatex final_report.tex
+```
+
+For background, see Leslie Lamport's [The Part-Time Parliament](https://lamport.azurewebsites.net/pubs/lamport-paxos.pdf)
+and [Paxos Made Simple](https://lamport.azurewebsites.net/pubs/paxos-simple.pdf).

@@ -1,0 +1,89 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{enumitem}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+
+\newtheorem{lemma}{Lemma}
+\newtheorem{theorem}{Theorem}
+\newcommand{\Ballots}{\mathcal{B}}
+\newcommand{\num}[1]{n(#1)}
+\newcommand{\dec}[1]{d(#1)}
+\newcommand{\qrm}[1]{Q(#1)}
+\newcommand{\voters}[1]{V(#1)}
+\newcommand{\MaxVote}{\operatorname{MaxVote}}
+
+\title{Readable Proofs of the First Lemma and Theorem}
+\author{Based on Leslie Lamport's \emph{The Part-Time Parliament}, Section 2.1}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section*{Notation and assumptions}
+
+Let $\Ballots$ be a finite set of ballots. A ballot $B$ has a number $\num{B}$,
+a decree $\dec{B}$, a quorum $\qrm{B}$, and a set of voters $\voters{B}$.
+Ballot $B$ is successful when $\qrm{B} \subseteq \voters{B}$. A vote records
+the ballot number and decree for which a priest voted.
+
+We use the following three conditions from the source:
+\begin{description}[leftmargin=2.4em,style=nextline]
+  \item[\textup{(B1)} Unique numbers.] Distinct ballots have distinct numbers.
+  \item[\textup{(B2)} Intersecting quorums.] Any two ballot quorums intersect.
+  \item[\textup{(B3)} Decree preservation.] For each ballot $C$, if a member of
+  $\qrm{C}$ has voted in an earlier ballot, then $\dec{C}$ equals the decree
+  attached to the highest-numbered vote cast by any member of $\qrm{C}$ before
+  $\num{C}$.
+\end{description}
+
+Write $\MaxVote(b,Q)$ for the highest-numbered vote cast by a member of $Q$
+in a ballot numbered less than $b$. It is undefined if no such vote exists.
+By (B1), a ballot number identifies at most one ballot, so the decree of a
+vote at that number is unambiguous.
+
+\begin{lemma}[A successful ballot fixes every later ballot]
+Assume (B1)--(B3). If $B$ is successful and $C$ is a ballot with
+$\num{C} > \num{B}$, then $\dec{C}=\dec{B}$.
+\end{lemma}
+
+\begin{proof}
+Suppose instead that some ballot later than $B$ has a different decree.
+Among all such ballots, choose $C$ with the smallest number. This choice is
+possible because $\Ballots$ is finite. Thus
+\[
+  \num{C}>\num{B}, \qquad \dec{C}\ne\dec{B},
+\]
+and every ballot numbered strictly between $B$ and $C$ has decree $\dec{B}$.
+
+By (B2), $\qrm{B}$ and $\qrm{C}$ intersect. Since $B$ is successful,
+every member of $\qrm{B}$ voted in $B$. Choose
+\[
+  p \in \qrm{B}\cap\qrm{C}.
+\]
+Then $p$'s vote in $B$ is among the votes considered by $\MaxVote(\num{C},
+\qrm{C})$. In particular, that maximum exists and its ballot number is at
+least $\num{B}$ and less than $\num{C}$.
+
+Let $X$ be the ballot containing this maximum vote. If $\num{X}=\num{B}$,
+then (B1) gives $X=B$. Otherwise $\num{B}<\num{X}<\num{C}$, so the minimal
+choice of $C$ implies $\dec{X}=\dec{B}$. In either case the maximum vote's
+decree is $\dec{B}$. Applying (B3) to $C$ now gives $\dec{C}=\dec{B}$,
+contradicting the choice of $C$.
+\end{proof}
+
+\begin{theorem}[All successful ballots agree]
+Assume (B1)--(B3). Any two successful ballots in $\Ballots$ have the same
+decree.
+\end{theorem}
+
+\begin{proof}
+Take successful ballots $B$ and $C$. If their numbers are equal, (B1) says
+they are the same ballot, so their decrees are equal. Otherwise, rename them
+if necessary so that $\num{B}<\num{C}$. The lemma applies to the successful
+ballot $B$ and the later ballot $C$, giving $\dec{C}=\dec{B}$.
+\end{proof}
+
+\end{document}

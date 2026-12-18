@@ -33,6 +33,16 @@ def parse_args(argv=None):
     parser.add_argument("--seed", type=int, help="First seed, incremented per trial")
     parser.add_argument("--trials", type=int, default=1)
     parser.add_argument("--output", type=Path, help="Append results to this CSV")
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Show live proposals, decisions and failures",
+    )
+    parser.add_argument(
+        "--trace",
+        action="store_true",
+        help="Include outgoing messages (implies --demo)",
+    )
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     if not 1 <= args.proposers <= args.processes:
@@ -67,12 +77,15 @@ def launch(config):
         command,
         cwd=Path(__file__).resolve().parent,
         timeout=config["timeout"] + 10,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=None if config.get("demo") else subprocess.PIPE,
         text=True,
     )
     if job.returncode:
         raise RuntimeError(
-            job.stderr.strip() or job.stdout.strip() or f"MPI exit {job.returncode}"
+            (job.stderr or "").strip()
+            or job.stdout.strip()
+            or f"MPI exit {job.returncode}"
         )
     return json.loads(job.stdout)
 
@@ -113,6 +126,8 @@ def main():
             )
         }
         config["seed"] = args.seed + trial
+        if args.demo or args.trace:
+            config["demo"] = {"trace": args.trace, "color": sys.stderr.isatty()}
         result = launch(config)
         successes += result["consensus_reached"]
         if result["consensus_reached"] and not result["timed_out"]:

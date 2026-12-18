@@ -10,6 +10,7 @@ from mpi4py import MPI
 
 from paxos import transport
 from paxos.driver import Driver
+from .demo import Demo
 from .results import Metrics, schedule, summarize
 
 
@@ -20,6 +21,8 @@ class MeasuredDriver(Driver):
         super().__init__(comm)
         self.metrics = Metrics()
         self.prepares = 0
+        self.demo = None
+        self._broadcasting = False
 
     def send(self, destination, payload):
         super().send(destination, payload)
@@ -27,10 +30,22 @@ class MeasuredDriver(Driver):
             self.metrics.local += 1
         else:
             self.metrics.network[payload["type"]] += 1
+        if self.demo and not self._broadcasting:
+            self.demo.message(f"rank {destination}", payload)
 
     def broadcast(self, payload):
-        # Driver.broadcast already calls self.send once for local delivery.
-        super().broadcast(payload)
+        # Driver.broadcast calls self.send for the local copy. Trace the
+        # broadcast once, including that copy, instead of duplicating it.
+        if self.demo:
+            if payload["type"] == "PREPARE":
+                event = "RETRY" if self.prepares else "PROPOSE"
+                self.demo.event(event, f"value={payload['value']}")
+            self.demo.message("all", payload)
+        self._broadcasting = True
+        try:
+            super().broadcast(payload)
+        finally:
+            self._broadcasting = False
         kind = payload["type"]
         self.metrics.network[kind] += self.size - 1
         if kind == "PREPARE":
@@ -60,6 +75,8 @@ async def run(config):
     comm.Barrier()
     start = monotonic()
     deadline = start + config["timeout"]
+    if config.get("demo"):
+        node.demo = Demo(node.rank, start, **config["demo"])
     if node.rank in proposers:
         node.propose(f"proposal_{node.rank}")
     # All competing requests start before the first protocol delivery.
@@ -90,6 +107,10 @@ async def run(config):
                 if node.paxos.decided_value is not None and report.decision is None:
                     report.decision = node.paxos.decided_value
                     report.decision_ms = (monotonic() - start) * 1000
+                    if node.demo:
+                        node.demo.event("DECIDED", f"value={report.decision}")
+                if node.demo and report.failed:
+                    node.demo.event("FAILED", f"messages_processed={report.processed}")
             if handled:
                 report.last_event_ms = (monotonic() - start) * 1000
             else:
@@ -99,6 +120,8 @@ async def run(config):
         pending = comm.allreduce(report.outstanding, op=MPI.SUM)
         timed_out = comm.bcast(monotonic() >= deadline if node.rank == 0 else None)
         if timed_out:
+            if node.demo and node.rank == 0:
+                node.demo.event("TIMEOUT", f"trial cutoff={config['timeout']}s")
             break
         if pending == 0:
             # An empty network can still have suspended handlers that will send.
@@ -119,7 +142,8 @@ async def run(config):
         pending = comm.allreduce(report.outstanding, op=MPI.SUM)
     MPI.Request.Waitall(node.pending_requests)
     if node.rank == 0:
-        result = summarize(config, reports, timed_out)
+        settings = {k: v for k, v in config.items() if k != "demo"}
+        result = summarize(settings, reports, timed_out)
         result["elapsed_ms"] = round(elapsed_ms, 3)
         print(json.dumps(result), flush=True)
 

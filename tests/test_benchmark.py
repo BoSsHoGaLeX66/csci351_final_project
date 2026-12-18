@@ -132,3 +132,30 @@ def test_empty_network_waits_for_async_handler(monkeypatch, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "SUCCESS", "Snapshot ignored a suspended handler"
     assert result["local_messages"] == 1, "Resuming a task counted a second delivery"
+
+
+def test_live_demo_and_trace(capfd):
+    baseline = launch(config())
+    assert "PROPOSE" not in capfd.readouterr().err, "Normal trials must stay quiet"
+    for trace in (False, True):
+        result = launch(config(demo={"trace": trace}))
+        events = capfd.readouterr().err
+        assert result.keys() == baseline.keys(), "Demo changed the CSV schema"
+        assert result["network_messages"] == 10, "Tracing changed the send count"
+        value = result["decision"]
+        proposer = result["proposer_ranks"][0]
+        assert f"rank {proposer}  PROPOSE  value={value}" in events, events
+        for rank in range(3):
+            assert events.count(f"rank {rank}  DECIDED  value={value}") == 1, events
+        assert events.count("PREPARE  -> all") == int(trace), events
+        assert events.count("PROMISE  -> rank") == (3 if trace else 0), events
+        assert "\033" not in events, "Redirected demo output should be plain text"
+
+
+def test_demo_crash_events(capfd):
+    result = launch(config(proposers=3, failures=1, fail_max=1, demo={"trace": False}))
+    events = capfd.readouterr().err
+    assert events.count("FAILED") == 1, events
+    assert f"rank {result['failed_ranks'][0]}  FAILED" in events, events
+    for rank in range(3):
+        assert f"rank {rank}  PROPOSE  value=proposal_{rank}" in events, events
